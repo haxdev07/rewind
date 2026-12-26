@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rewind</title>
+<style>
+body{font:14px system-ui,sans-serif;margin:16px;background:#111;color:#eee}
+pre,code,button{font:13px ui-monospace,monospace}
+input{width:100%}
+#code div{white-space:pre;padding:0 6px}
+#code .on{background:#264f78}
+section{background:#1c1c1c;padding:10px;margin-top:10px;border-radius:6px;overflow:auto}
+button{display:block;background:none;border:0;color:#9cdcfe;cursor:pointer;text-align:left;padding:3px 0}
+</style>
+<h2 id="title"></h2>
+<input id="slider" type="range" min="0" value="0">
+<div id="status"></div>
+<section id="code"></section>
+<section><b>Variables (click one: why this value?)</b><div id="vars"></div></section>
+<section><b>Cause chain</b><div id="why"></div></section>
+<script>
+const D = __DATA__;
+const $ = id => document.getElementById(id);
+function el(tag, text, parent) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  parent.appendChild(node);
+  return node;
+}
+$("title").textContent = "Rewind: " + D.file;
+D.source.forEach((text, i) => el("div", String(i + 1).padStart(3) + "  " + text, $("code")));
+$("slider").max = Math.max(D.steps.length - 1, 0);
+
+function why(id) {
+  $("why").textContent = "";
+  const seen = new Set(), queue = [id];
+  while (queue.length) {
+    const i = queue.shift();
+    if (seen.has(i)) continue;
+    seen.add(i);
+    const c = D.changes[i];
+    el("button", `line ${c.line}: ${c.name} = ${c.value}`, $("why")).onclick = () => go(c.step);
+    queue.push(...c.causes);
+  }
+}
+
+function go(n) {
+  const step = D.steps[n];
+  if (!step) return;
+  $("slider").value = n;
+  [...$("code").children].forEach((d, i) => d.className = i + 1 === step.line ? "on" : "");
+  $("status").textContent = `Step ${n + 1}/${D.steps.length} in ${step.func}` +
+    (D.error ? ` | crashed with ${D.error}` : "") + (D.truncated ? " | truncated" : "");
+  const latest = new Map();
+  D.changes.forEach((c, i) => { if (c.step <= n) latest.set(c.frame + ":" + c.name, i); });
+  $("vars").textContent = "";
+  latest.forEach(i => {
+    const c = D.changes[i];
+    el("button", `[frame ${c.frame}] ${c.name} = ${c.value}`, $("vars")).onclick = () => why(i);
+  });
+}
+$("slider").oninput = e => go(+e.target.value);
+go(0);
+</script>
