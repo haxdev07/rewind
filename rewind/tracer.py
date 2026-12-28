@@ -1,24 +1,19 @@
-"""Run a script under sys.settrace and record only what changed at each step."""
+"""Run a script under sys.settrace and keep what changed in the last N steps."""
 import ast
 import os
 import sys
 import types
+from collections import deque
+
+from .summary import show
 
 SKIP = (types.ModuleType, types.FunctionType, type)
-MAX_REPR = 120
-
-
-def _show(value):
-    try:
-        text = repr(value)
-    except Exception:
-        text = "<unprintable>"
-    return text if len(text) <= MAX_REPR else text[:MAX_REPR] + "..."
 
 
 def _snapshot(frame):
-    return {name: _show(value) for name, value in list(frame.f_locals.items())
-            if not name.startswith(("__", ".")) and not isinstance(value, SKIP)}
+    return {name: show(value) for name, value in list(frame.f_locals.items())
+            if name != "_" and not name.startswith(("__", "."))
+            and not isinstance(value, SKIP)}
 
 
 def _names_by_line(source):
@@ -35,17 +30,17 @@ class Tracer:
         self.path = path
         self.names = _names_by_line(source)
         self.max_steps = max_steps
-        self.steps = []      # {line, func, changes: [change ids]}
-        self.changes = []    # {step, line, frame, name, value, causes}
-        self.frames = {}     # live frame -> state
+        self.steps = deque()  # {line, frame, stack, changes, ended}
+        self.changes = {}     # id -> {line, frame, name, value, causes}
+        self.base = {}        # (frame, name) -> newest change older than the window
+        self.frames = {}      # live frame -> state
+        self.funcs = {}       # frame id -> function name
         self.frame_count = 0
-        self.truncated = False
+        self.change_count = 0
+        self.dropped = 0
 
     def trace(self, frame, event, arg):
         if frame.f_code.co_filename != self.path:
-            return None
-        if len(self.steps) >= self.max_steps:
-            self.truncated = True
             return None
         if event == "call":
             self._enter(frame)
@@ -54,20 +49,48 @@ class Tracer:
             self._record(frame, state)
             if event == "line":
                 state["line"] = frame.f_lineno
-                self.steps.append({"line": frame.f_lineno,
-                                   "func": frame.f_code.co_name, "changes": []})
+                self._step(frame, state)
             elif event == "return":
                 caller = self.frames.get(frame.f_back)
                 if caller:  # hand the return line's causes to the caller
                     caller["returned"] += self._causes(state, state["line"])
+                if self.steps:
+                    self.steps[-1]["ended"].append(state["id"])
                 del self.frames[frame]
         return self.trace
+
+    def _step(self, frame, state):
+        stack = []
+        while frame is not None:
+            if frame in self.frames:
+                stack.append(self.frames[frame]["id"])
+            frame = frame.f_back
+        self.steps.append({"line": state["line"], "frame": state["id"],
+                           "stack": stack[::-1], "changes": [], "ended": []})
+        while len(self.steps) > self.max_steps:
+            self._drop_oldest()
+
+    def _drop_oldest(self):
+        """Fold the oldest step into the base values, so memory stays bounded."""
+        old = self.steps.popleft()
+        self.dropped += 1
+        for cid in old["changes"]:
+            change = self.changes[cid]
+            key = (change["frame"], change["name"])
+            if key in self.base:
+                del self.changes[self.base[key]]
+            self.base[key] = cid
+        if old["ended"]:
+            ended = set(old["ended"])
+            for key in [k for k in self.base if k[0] in ended]:
+                del self.changes[self.base.pop(key)]
 
     def _enter(self, frame):
         self.frame_count += 1
         state = {"id": self.frame_count, "line": None, "seen": {}, "last": {},
                  "returned": []}
         self.frames[frame] = state
+        self.funcs[state["id"]] = frame.f_code.co_name
         caller = self.frames.get(frame.f_back)
         if not caller or not self.steps:
             return
@@ -91,32 +114,50 @@ class Tracer:
                 self._add(state, name, value, state["line"], causes)
 
     def _add(self, state, name, value, line, causes):
-        cid = len(self.changes)
-        step = len(self.steps) - 1
-        self.changes.append({"step": step, "line": line, "frame": state["id"],
-                             "name": name, "value": value, "causes": causes})
-        self.steps[step]["changes"].append(cid)
+        cid = self.change_count
+        self.change_count += 1
+        self.changes[cid] = {"line": line, "frame": state["id"], "name": name,
+                             "value": value, "causes": causes}
+        self.steps[-1]["changes"].append(cid)
         state["seen"][name] = value
         state["last"][name] = cid
 
+    def export(self):
+        kept = self.changes
+        changes = {cid: dict(c, causes=[x for x in c["causes"] if x in kept],
+                             older=any(x not in kept for x in c["causes"]))
+                   for cid, c in kept.items()}
+        steps = [{"line": s["line"], "frame": s["frame"], "stack": s["stack"],
+                  "changes": [c for c in s["changes"] if c in kept]}
+                 for s in self.steps]
+        used = {c["frame"] for c in changes.values()}
+        used.update(f for s in steps for f in s["stack"])
+        return {"steps": steps, "changes": changes, "base": list(self.base.values()),
+                "funcs": {f: self.funcs[f] for f in used}, "dropped": self.dropped}
 
-def trace_file(path, max_steps=5000):
+
+def trace_file(path, max_steps=5000, args=()):
     path = os.path.abspath(path)
     with open(path, encoding="utf-8") as handle:
         source = handle.read()
     tracer = Tracer(path, source, max_steps)
     code = compile(source, path, "exec")
     error = None
-    old_path = sys.path[:]
+    old_path, old_argv = sys.path[:], sys.argv[:]
     sys.path.insert(0, os.path.dirname(path))
+    sys.argv = [path, *args]
     try:
         sys.settrace(tracer.trace)
         exec(code, {"__name__": "__main__", "__file__": path})
+    except SystemExit as exc:
+        if exc.code not in (None, 0):
+            error = f"SystemExit: {exc.code}"
+    except KeyboardInterrupt:
+        error = "stopped with Ctrl+C"
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
     finally:
         sys.settrace(None)
-        sys.path[:] = old_path
+        sys.path[:], sys.argv[:] = old_path, old_argv
     return {"file": os.path.basename(path), "source": source.splitlines(),
-            "steps": tracer.steps, "changes": tracer.changes,
-            "error": error, "truncated": tracer.truncated}
+            "error": error, **tracer.export()}

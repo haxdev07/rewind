@@ -4,7 +4,9 @@
 <style>
 body{font:14px system-ui,sans-serif;margin:16px;background:#111;color:#eee}
 pre,code,button{font:13px ui-monospace,monospace}
-input{width:100%}
+input{width:100%;box-sizing:border-box}
+#search,.nav button{padding:6px;margin:6px 6px 0 0;border:1px solid #444;border-radius:4px;background:#111;color:#eee}
+.nav button{display:inline-block}
 #code div{white-space:pre;padding:0 6px}
 #code .on{background:#264f78}
 section{background:#1c1c1c;padding:10px;margin-top:10px;border-radius:6px;overflow:auto}
@@ -14,7 +16,10 @@ button{display:block;background:none;border:0;color:#9cdcfe;cursor:pointer;text-
 <input id="slider" type="range" min="0" value="0">
 <div id="status"></div>
 <section id="code"></section>
-<section><b>Variables (click one: why this value?)</b><div id="vars"></div></section>
+<section><b>Variables (click one: why this value?)</b>
+<input id="search" type="search" placeholder="Search variables">
+<div class="nav"><button id="prev">&#9664; previous change</button><button id="next">next change &#9654;</button><span id="picked"></span></div>
+<div id="vars"></div></section>
 <section><b>Cause chain</b><div id="why"></div></section>
 <script>
 const D = __DATA__;
@@ -29,34 +34,71 @@ $("title").textContent = "Rewind: " + D.file;
 D.source.forEach((text, i) => el("div", String(i + 1).padStart(3) + "  " + text, $("code")));
 $("slider").max = Math.max(D.steps.length - 1, 0);
 
+const label = f => D.funcs[f] === "<module>" ? "global" : D.funcs[f] + "()";
+const same = (a, b) => a.name === b.name && D.funcs[a.frame] === D.funcs[b.frame];
+const stepOf = {};
+D.steps.forEach((s, n) => s.changes.forEach(i => stepOf[i] = n));
+let now = 0, picked = null;
+
 function why(id) {
+  picked = D.changes[id];
+  $("picked").textContent = `${label(picked.frame)}: ${picked.name}`;
   $("why").textContent = "";
   const seen = new Set(), queue = [id];
-  while (queue.length) {
+  let older = false;
+  while (queue.length && seen.size < 200) {
     const i = queue.shift();
     if (seen.has(i)) continue;
     seen.add(i);
     const c = D.changes[i];
-    el("button", `line ${c.line}: ${c.name} = ${c.value}`, $("why")).onclick = () => go(c.step);
+    older = older || c.older;
+    el("button", `line ${c.line}: ${c.name} = ${c.value}`, $("why")).onclick = () => go(stepOf[i] ?? 0);
     queue.push(...c.causes);
   }
+  if (older || queue.length) el("div", "Earlier causes are not shown.", $("why"));
+}
+
+function jump(direction) {
+  if (!picked) return;
+  for (let n = now + direction; n >= 0 && n < D.steps.length; n += direction) {
+    const id = D.steps[n].changes.find(i => same(D.changes[i], picked));
+    if (id !== undefined) { go(n); why(id); return; }
+  }
+}
+
+function variables() {
+  const latest = new Map();
+  const keep = i => latest.set(D.changes[i].frame + ":" + D.changes[i].name, i);
+  D.base.forEach(keep);
+  for (let n = 0; n <= now; n++) D.steps[n].changes.forEach(keep);
+  const text = $("search").value.toLowerCase();
+  $("vars").textContent = "";
+  D.steps[now].stack.forEach(frame => {
+    const ids = [...latest.values()].filter(i => D.changes[i].frame === frame &&
+      D.changes[i].name.toLowerCase().includes(text));
+    if (!ids.length) return;
+    el("h4", label(frame), $("vars"));
+    ids.forEach(i => {
+      const c = D.changes[i];
+      el("button", `${c.name} = ${c.value}`, $("vars")).onclick = () => why(i);
+    });
+  });
 }
 
 function go(n) {
   const step = D.steps[n];
   if (!step) return;
+  now = n;
   $("slider").value = n;
   [...$("code").children].forEach((d, i) => d.className = i + 1 === step.line ? "on" : "");
-  $("status").textContent = `Step ${n + 1}/${D.steps.length} in ${step.func}` +
-    (D.error ? ` | crashed with ${D.error}` : "") + (D.truncated ? " | truncated" : "");
-  const latest = new Map();
-  D.changes.forEach((c, i) => { if (c.step <= n) latest.set(c.frame + ":" + c.name, i); });
-  $("vars").textContent = "";
-  latest.forEach(i => {
-    const c = D.changes[i];
-    el("button", `[frame ${c.frame}] ${c.name} = ${c.value}`, $("vars")).onclick = () => why(i);
-  });
+  $("status").textContent = `Step ${D.dropped + n + 1}/${D.dropped + D.steps.length} in ${label(step.frame)}` +
+    (D.dropped ? ` | showing the last ${D.steps.length}` : "") +
+    (D.error ? ` | ended with ${D.error}` : "");
+  variables();
 }
 $("slider").oninput = e => go(+e.target.value);
+$("search").oninput = () => D.steps.length && variables();
+$("prev").onclick = () => jump(-1);
+$("next").onclick = () => jump(1);
 go(0);
 </script>
